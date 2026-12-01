@@ -17,7 +17,7 @@ class ViewerPage extends StatefulWidget {
   State<ViewerPage> createState() => _ViewerPageState();
 }
 
-class _ViewerPageState extends State<ViewerPage> {
+class _ViewerPageState extends State<ViewerPage> with WidgetsBindingObserver {
   CameraClient? _client;
   StreamSubscription<Uint8List>? _frameSub;
   StreamSubscription<GyroSample>? _gyroSub;
@@ -31,6 +31,13 @@ class _ViewerPageState extends State<ViewerPage> {
   bool _recording = false;
 
   bool _connected = false;
+  bool _connecting = false;
+  bool _suspended = false;
+  bool _mobileControls = false;
+  Timer? _watchdog;
+  DateTime? _lastFrameAt;
+  DateTime? _connectedAt;
+  DateTime? _lastRetryAt;
   String _status = 'Disconnected';
 
   double _extraRotation = 90;
@@ -49,33 +56,133 @@ class _ViewerPageState extends State<ViewerPage> {
   final List<SensorPoint> _sensorBuffer = [];
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
   void dispose() {
-    _disconnect();
+    WidgetsBinding.instance.removeObserver(this);
+    _watchdog?.cancel();
+    // If a connection is still being opened, _connect cleans it up when
+    // start() completes. Do not race socket binding with teardown.
+    if (!_connecting) unawaited(_teardown(_client));
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _suspended = true;
+      _watchdog?.cancel();
+      if (mounted && _connected) {
+        setState(() {
+          _frame = null;
+          _fps = 0;
+          _status = 'Paused';
+        });
+      }
+    } else if (state == AppLifecycleState.resumed && _suspended) {
+      _suspended = false;
+      if (_connected && mounted) {
+        _lastFrameAt = null;
+        _connectedAt = DateTime.now();
+        _lastRetryAt = null;
+        _frameTimes.clear();
+        setState(() {
+          _frame = null;
+          _fps = 0;
+          _status = 'Waiting for video…';
+        });
+        _retryStream();
+        _startWatchdog();
+      }
+    }
+  }
+
   Future<void> _connect() async {
-    final client = CameraClient();
+    if (_connecting || _connected || _suspended) return;
+    // Direct unicast is sufficient according to docs/PROTOCOL.md. Preserve
+    // desktop discovery; iOS sideloads may lack multicast authorization.
+    final client = CameraClient(useBroadcastDiscovery: !Platform.isIOS);
     _client = client;
+    _lastFrameAt = null;
+    _lastRetryAt = null;
+    _frameTimes.clear();
     _frameSub = client.frames.listen(_onFrame);
     _gyroSub = client.gyro.listen(_onGyro);
-    setState(() => _status = 'Connecting…');
+    setState(() {
+      _connecting = true;
+      _frame = null;
+      _fps = 0;
+      _status = 'Connecting…';
+    });
     try {
       await client.start();
+      if (!mounted) {
+        await _teardown(client);
+        return;
+      }
+      _connectedAt = DateTime.now();
+      setState(() {
+        _connecting = false;
+        _connected = true;
+        _status = _frame == null ? 'Waiting for video…' : 'Streaming';
+      });
+      _startWatchdog();
+    } catch (e) {
+      await _teardown(client);
+      _client = null;
       if (!mounted) return;
       setState(() {
-        _connected = true;
-        _status = 'Streaming';
+        _connecting = false;
+        _connected = false;
+        _frame = null;
+        _status = 'Connect failed: $e';
       });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _status = 'Connect failed: $e');
-      await _teardown(client);
+    }
+  }
+
+  void _startWatchdog() {
+    _watchdog?.cancel();
+    if (_suspended) return;
+    _watchdog = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted || !_connected || _suspended) return;
+      final last = _lastFrameAt ?? _connectedAt;
+      if (last == null || DateTime.now().difference(last) <
+          const Duration(seconds: 2)) return;
+      // A stale image must not look like a live camera view.
+      if (_frame != null || _status != 'Signal lost — retrying…') {
+        setState(() {
+          _frame = null;
+          _fps = 0;
+          _frameTimes.clear();
+          _status = 'Signal lost — retrying…';
+        });
+      }
+      final retry = _lastRetryAt;
+      if (retry == null || DateTime.now().difference(retry) >=
+          const Duration(seconds: 3)) {
+        _retryStream();
+      }
+    });
+  }
+
+  void _retryStream() {
+    _lastRetryAt = DateTime.now();
+    try {
+      _client?.requestStream(includeWake: !Platform.isIOS);
+    } on SocketException {
+      // Stay visibly disconnected until fresh packets arrive or the user
+      // disconnects. No claim of a live stream before the next frame.
     }
   }
 
   void _onFrame(Uint8List bytes) {
+    if (!mounted || _suspended) return;
     final now = DateTime.now();
+    _lastFrameAt = now;
     _frameTimes.add(now);
     _frameTimes
         .removeWhere((t) => now.difference(t) > const Duration(seconds: 5));
@@ -86,11 +193,13 @@ class _ViewerPageState extends State<ViewerPage> {
     }
     setState(() {
       _frame = bytes;
+      _status = 'Streaming';
       _fps = _frameTimes.length / 5.0;
     });
   }
 
   void _onGyro(GyroSample s) {
+    if (!mounted || _suspended) return;
     final double? rawRoll = rollFromAxes(s.x, s.y, s.z);
     _roll.update(rawRoll);
     _lastGyro = s;
@@ -105,15 +214,27 @@ class _ViewerPageState extends State<ViewerPage> {
   }
 
   Future<void> _disconnect() async {
-    await _teardown(_client);
-    _client = null;
+    if (_connecting) return;
+    _watchdog?.cancel();
     if (mounted) {
       setState(() {
+        _connecting = true;
         _connected = false;
         _frame = null;
-        _status = 'Disconnected';
+        _status = 'Disconnecting…';
         _fps = 0;
       });
+    }
+    try {
+      await _teardown(_client);
+    } finally {
+      _client = null;
+      if (mounted) {
+        setState(() {
+          _connecting = false;
+          _status = 'Disconnected';
+        });
+      }
     }
   }
 
@@ -179,6 +300,9 @@ class _ViewerPageState extends State<ViewerPage> {
   }
 
   Future<void> _toggleRecording() async {
+    // Desktop uses an external ffmpeg executable. Native iOS recording is
+    // deliberately disabled in this milestone rather than failing at export.
+    if (Platform.isIOS) return;
     if (!_recording) {
       // Start a fresh session; frames arriving right after this are captured
       // with the stopwatch clock relative to the recording start.
@@ -235,12 +359,83 @@ class _ViewerPageState extends State<ViewerPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Row(
-        children: [
-          Expanded(child: _buildStage()),
-          SizedBox(width: 300, child: _buildPanel()),
-        ],
+      body: SafeArea(
+        child: LayoutBuilder(builder: (context, constraints) {
+          if (Platform.isIOS || Platform.isAndroid || constraints.maxWidth < 650) {
+            return _buildMobileLayout(constraints);
+          }
+          return Row(
+            children: [
+              Expanded(child: _buildStage()),
+              SizedBox(width: 300, child: _buildPanel()),
+            ],
+          );
+        }),
       ),
+    );
+  }
+
+  Widget _buildMobileLayout(BoxConstraints constraints) {
+    final landscape = constraints.maxWidth > constraints.maxHeight;
+    final controls = _mobileControls
+        ? _buildPanel(includeActions: false)
+        : null;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Row(
+            children: [
+              Expanded(child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('HND Viewer', style: Theme.of(context).textTheme.titleMedium),
+                  Text(_status, maxLines: 2, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: _frame != null
+                      ? Colors.lightGreen : Colors.orangeAccent)),
+                ],
+              )),
+              if (_frame != null)
+                Padding(padding: const EdgeInsets.only(right: 8),
+                  child: Text('${_fps.toStringAsFixed(1)} FPS',
+                    style: const TextStyle(fontSize: 12))),
+              FilledButton(
+                onPressed: _connecting ? null : (_connected ? _disconnect : _connect),
+                child: _buttonLabel(_connected ? 'Disconnect' : 'Connect'),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: landscape && controls != null
+              ? Row(children: [Expanded(child: _buildStage()),
+                  SizedBox(width: 260, child: controls)])
+              : Column(children: [Expanded(child: _buildStage()),
+                  if (controls != null)
+                    SizedBox(height: math.min(260.0, constraints.maxHeight * 0.35),
+                      child: controls)]),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              Expanded(child: TextButton.icon(
+                onPressed: _frame != null ? _saveSnapshot : null,
+                icon: const Icon(Icons.camera_alt_outlined), label: const Text('Photo'))),
+              if (!Platform.isIOS)
+                Expanded(child: TextButton.icon(
+                  onPressed: _frame != null || _recording ? _toggleRecording : null,
+                  icon: Icon(_recording ? Icons.stop_circle_outlined : Icons.fiber_manual_record),
+                  label: Text(_recording ? 'Stop' : 'Record'))),
+              Expanded(child: TextButton.icon(
+                onPressed: () => setState(() => _mobileControls = !_mobileControls),
+                icon: Icon(_mobileControls ? Icons.expand_more : Icons.tune),
+                label: Text(_mobileControls ? 'Hide' : 'Controls'))),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -265,7 +460,13 @@ class _ViewerPageState extends State<ViewerPage> {
         // Transform.rotate (the camera image is mounted 90° rotated, hence
         // the default _extraRotation).
         final Widget stage = _frame == null
-            ? const Center(child: Text('No video — connect to the camera'))
+            ? Center(child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(_connected
+                    ? 'No live video\nKeep the camera close to your phone.'
+                    : 'No video — connect to the camera',
+                  textAlign: TextAlign.center),
+              ))
             : LayoutBuilder(
                 builder: (context, videoConstraints) {
                   final double size = math.min(
@@ -298,7 +499,7 @@ class _ViewerPageState extends State<ViewerPage> {
               child: Container(
                 color: const Color(0xFF05070A),
                 alignment: Alignment.center,
-                child: stage,
+                child: ClipRect(child: stage),
               ),
             ),
             if (_showSensorData)
@@ -313,7 +514,7 @@ class _ViewerPageState extends State<ViewerPage> {
     );
   }
 
-  Widget _buildPanel() {
+  Widget _buildPanel({bool includeActions = true}) {
     final roll = _roll.valid ? _roll.angle ?? 0 : 0;
     return Material(
       color: const Color(0xFF141A1E),
@@ -321,6 +522,7 @@ class _ViewerPageState extends State<ViewerPage> {
         padding: const EdgeInsets.all(18),
         child: ListView(
           children: [
+          if (includeActions) ...[
           Text(
             'HND-NE3-D Ear Camera',
             style: Theme.of(context).textTheme.titleMedium,
@@ -332,13 +534,13 @@ class _ViewerPageState extends State<ViewerPage> {
                 child: Text(
                   _status,
                   style: TextStyle(
-                    color: _connected ? Colors.lightGreen : Colors.blueGrey,
+                    color: _frame != null ? Colors.lightGreen : Colors.orangeAccent,
                     fontSize: 12,
                   ),
                 ),
               ),
               FilledButton(
-                onPressed: _connected ? _disconnect : _connect,
+                onPressed: _connecting ? null : (_connected ? _disconnect : _connect),
                 child: _buttonLabel(_connected ? 'Disconnect' : 'Connect'),
               ),
             ],
@@ -355,13 +557,15 @@ class _ViewerPageState extends State<ViewerPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: FilledButton.tonal(
-                  onPressed: _frame != null ? _toggleRecording : null,
+                  onPressed: !Platform.isIOS && (_frame != null || _recording)
+                      ? _toggleRecording : null,
                   child: _buttonLabel(_recording ? 'Stop recording' : 'Record'),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 16),
+          ],
           _slider('Extra rotation', _extraRotation, -180, 360, null, (v) {
             setState(() => _extraRotation = v);
           }, '${_extraRotation.round()}°'),

@@ -34,7 +34,8 @@ class VideoReassembler {
   /// Returns a complete JPEG frame once the frame finishes reassembling,
   /// otherwise null (still incomplete, or a malformed datagram).
   Uint8List? push(Uint8List datagram) {
-    if (datagram.length < _headerLen) return null;
+    if (datagram.length < _headerLen || datagram.length > 1472) return null;
+    if (datagram[3] != 0x04 || datagram[1] > 1) return null;
 
     final int fid = datagram[0];
     final int eof = datagram[1];
@@ -61,8 +62,18 @@ class VideoReassembler {
       _total[slot] = pkg + 1;
     }
 
-    if (_total[slot] > 0 && _count[slot] == _total[slot]) {
-      return _join(slot);
+    if (_total[slot] > 0 && _count[slot] >= _total[slot]) {
+      // A malformed final-fragment index can otherwise lead to a null
+      // dereference even when the total number of fragments matches.
+      for (var i = 0; i < _total[slot]; i++) {
+        if (_buf[slot][i] == null) return null;
+      }
+      final jpg = _join(slot);
+      if (jpg.length < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 ||
+          jpg[jpg.length - 2] != 0xff || jpg[jpg.length - 1] != 0xd9) {
+        return null;
+      }
+      return jpg;
     }
     return null;
   }

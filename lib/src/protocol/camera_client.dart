@@ -19,6 +19,7 @@ class CameraClient {
     this.localGyroPort = portGyro,
     this.remoteVideoPort = portVideo,
     this.remoteGyroPort = portGyro,
+    this.useBroadcastDiscovery = true,
   });
 
   /// Camera address (the AP gateway).
@@ -38,6 +39,10 @@ class CameraClient {
 
   /// Camera port gyro commands are sent to.
   final int remoteGyroPort;
+
+  /// Discovery is optional for this fixed-address camera. Avoid broadcast
+  /// in the iOS viewer, where it may require a multicast entitlement.
+  final bool useBroadcastDiscovery;
 
   final VideoReassembler _reassembler = VideoReassembler();
   final StreamController<Uint8List> _frames =
@@ -63,22 +68,35 @@ class CameraClient {
   Future<void> start() async {
     _videoSocket =
         await RawDatagramSocket.bind(InternetAddress.anyIPv4, localVideoPort);
-    _videoSocket!.broadcastEnabled = true;
-    _videoSub = _videoSocket!.listen(_onVideoEvent);
+    if (useBroadcastDiscovery) _videoSocket!.broadcastEnabled = true;
+    _videoSub = _videoSocket!.listen(_onVideoEvent, onError: (Object _) {});
 
     _gyroSocket =
         await RawDatagramSocket.bind(InternetAddress.anyIPv4, localGyroPort);
-    _gyroSub = _gyroSocket!.listen(_onGyroEvent);
+    _gyroSub = _gyroSocket!.listen(_onGyroEvent, onError: (Object _) {});
 
-    // Wake (broadcast twice), then subscribe and start.
-    _videoSocket!.send(wake, InternetAddress(broadcast), portDiscovery);
-    _videoSocket!.send(wake, InternetAddress(broadcast), portDiscovery);
-    _gyroSocket!.send(gyroSubscribe, InternetAddress(host), remoteGyroPort);
-    _videoSocket!.send(startVideo, InternetAddress(host), remoteVideoPort);
-
+    requestStream(includeWake: useBroadcastDiscovery);
     _heartbeat = Timer.periodic(const Duration(seconds: 2), (_) {
-      _videoSocket?.send(heartbeat, InternetAddress(host), remoteVideoPort);
+      try {
+        _videoSocket?.send(heartbeat, InternetAddress(host), remoteVideoPort);
+      } on SocketException {
+        // A Wi-Fi interruption is handled by the viewer's stale-frame check.
+      }
     });
+  }
+
+  /// Reissue subscription and start commands without rebinding the sockets.
+  /// The camera protocol documents discovery as optional for streaming.
+  void requestStream({bool includeWake = false}) {
+    final video = _videoSocket;
+    final gyro = _gyroSocket;
+    if (video == null || gyro == null) return;
+    if (includeWake && useBroadcastDiscovery) {
+      video.send(wake, InternetAddress(broadcast), portDiscovery);
+      video.send(wake, InternetAddress(broadcast), portDiscovery);
+    }
+    gyro.send(gyroSubscribe, InternetAddress(host), remoteGyroPort);
+    video.send(startVideo, InternetAddress(host), remoteVideoPort);
   }
 
   /// One-shot discovery: returns the camera's dev-info JSON, or null on
@@ -110,7 +128,7 @@ class CameraClient {
   void _onVideoEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
     final Datagram? d = _videoSocket?.receive();
-    if (d == null || d.data.length < 4) return;
+    if (d == null || d.address.address != host || d.data.length < 4) return;
     final Uint8List? jpg = _reassembler.push(d.data);
     if (jpg != null) _frames.add(jpg);
   }
@@ -118,7 +136,7 @@ class CameraClient {
   void _onGyroEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
     final Datagram? d = _gyroSocket?.receive();
-    if (d == null || d.data.length < 20) return;
+    if (d == null || d.address.address != host || d.data.length < 20) return;
     _gyro.add(parseGyro(d.data));
   }
 
@@ -130,7 +148,11 @@ class CameraClient {
     await _gyroSub?.cancel();
     _videoSub = null;
     _gyroSub = null;
-    _videoSocket?.send(stopVideo, InternetAddress(host), remoteVideoPort);
+    try {
+      _videoSocket?.send(stopVideo, InternetAddress(host), remoteVideoPort);
+    } on SocketException {
+      // The camera may already be out of range.
+    }
     _videoSocket?.close();
     _gyroSocket?.close();
     _videoSocket = null;

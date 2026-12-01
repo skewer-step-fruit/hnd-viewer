@@ -33,6 +33,18 @@ void main() {
     expect(r.push(_frag(1, 1, 1, payload)), jpeg);
   });
 
+  test('rejects a malformed frame with a missing first fragment', () {
+    final r = VideoReassembler();
+    expect(r.push(_frag(9, 0, 3, [0xaa])), isNull);
+    expect(r.push(_frag(9, 1, 2, [0xff, 0xd9])), isNull);
+  });
+
+  test('ignores an invalid header and an incomplete JPEG', () {
+    final r = VideoReassembler();
+    expect(r.push(Uint8List.fromList([1, 1, 1, 0, 0xff, 0xd8, 0xff, 0xd9])), isNull);
+    expect(r.push(_frag(2, 1, 1, [0xff, 0xd8, 0xaa])), isNull);
+  });
+
   test('ignores a short datagram', () {
     final r = VideoReassembler();
     expect(r.push(Uint8List.fromList([1, 2, 3])), isNull);
